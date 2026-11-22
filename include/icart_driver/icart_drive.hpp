@@ -41,11 +41,14 @@ private:
   double p_gain_;
   double i_gain_;
   double d_gain_;
-  double drive_yaw_integral_limit_;
+  double drive_yaw_correction_limit_;
+  // yaw角速度ローパスの時定数[s]
+  static constexpr double YAW_RATE_FILTER_TAU = 0.1;
   double yaw_rate_ = 0.0;
   double yaw_error_integral_ = 0.0;
   double last_yaw_error_ = 0.0;
   std::chrono::steady_clock::time_point last_imu_;
+  rclcpp::Time last_imu_stamp_{0, 0, RCL_ROS_TIME};
   std::string odom_frame_id_;
   std::string base_frame_id_;
   bool ypspur_flag_ = false;

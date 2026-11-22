@@ -14,7 +14,7 @@ angular_max_acc(get_parameter("angular_max.acc").as_double()),
 p_gain_(get_parameter_or("p_gain", 0.5)),
 i_gain_(get_parameter_or("i_gain", 1.0)),
 d_gain_(get_parameter_or("d_gain", 0.0)),
-drive_yaw_integral_limit_(get_parameter_or("drive_yaw_integral_limit", 0.3)),
+drive_yaw_correction_limit_(get_parameter_or("drive_yaw_correction_limit", 0.54)),
 odom_frame_id_(get_parameter("odom_frame_id").as_string()),
 base_frame_id_(get_parameter("base_frame_id").as_string())
 {
@@ -51,7 +51,7 @@ IcartDriver::~IcartDriver()
 void IcartDriver::apply_limits()
 {
     Spur_set_vel(linear_max_vel);
-    Spur_set_angvel(angular_max_vel);
+    Spur_set_angvel(angular_max_vel + drive_yaw_correction_limit_);
     Spur_set_accel(linear_max_acc);
     Spur_set_angaccel(angular_max_acc);
 }
@@ -78,8 +78,20 @@ void IcartDriver::bringup_ypspur()
 
 void IcartDriver::imu_callback(const sensor_msgs::msg::Imu::SharedPtr msg)
 {
-    yaw_rate_ += 0.02 * (msg->angular_velocity.y - yaw_rate_);
-    last_imu_ = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    const rclcpp::Time stamp(msg->header.stamp, RCL_ROS_TIME);
+    const double dt = stamp.nanoseconds() != 0
+        ? (stamp - last_imu_stamp_).seconds()
+        : std::chrono::duration<double>(now - last_imu_).count();
+    const double rate = msg->angular_velocity.y;
+    if(dt <= 0.0 || dt > cmd_vel_timeout_ms * 1e-3){
+        // 初回・途絶後はフィルタを初期化
+        yaw_rate_ = rate;
+    }else{
+        yaw_rate_ += dt / (YAW_RATE_FILTER_TAU + dt) * (rate - yaw_rate_);
+    }
+    last_imu_stamp_ = stamp;
+    last_imu_ = now;
 }
 
 void IcartDriver::cmd_vel_callback(const geometry_msgs::msg::Twist::SharedPtr msg)
@@ -88,12 +100,16 @@ void IcartDriver::cmd_vel_callback(const geometry_msgs::msg::Twist::SharedPtr ms
     const double dt = std::chrono::duration<double>(now - last_cmd_vel_).count();
     const bool moving = msg->linear.x != 0.0 || msg->angular.z != 0.0;
     const bool imu_alive = now - last_imu_ < std::chrono::milliseconds(cmd_vel_timeout_ms);
-    double angular = msg->angular.z;
+    const double limit = drive_yaw_correction_limit_;
+    const double cmd_angular = std::clamp(msg->angular.z, -angular_max_vel, angular_max_vel);
+
+    // yawの補正
+    double angular = cmd_angular;
     if(moving && imu_alive && cmd_vel_active_ && dt > 0.0){
-        const double error = msg->angular.z - yaw_rate_;
-        yaw_error_integral_ = std::clamp(
-            yaw_error_integral_ + i_gain_ * error * dt, -drive_yaw_integral_limit_, drive_yaw_integral_limit_);
-        angular += p_gain_ * error + yaw_error_integral_ + d_gain_ * (error - last_yaw_error_) / dt;
+        const double error = cmd_angular - yaw_rate_;
+        yaw_error_integral_ = std::clamp(yaw_error_integral_ + i_gain_ * error * dt, -limit, limit);
+        angular += std::clamp(
+            p_gain_ * error + yaw_error_integral_ + d_gain_ * (error - last_yaw_error_) / dt, -limit, limit);
         last_yaw_error_ = error;
     }else{
         yaw_error_integral_ = 0.0;
