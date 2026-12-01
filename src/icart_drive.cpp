@@ -16,7 +16,13 @@ i_gain_(get_parameter_or("i_gain", 1.0)),
 d_gain_(get_parameter_or("d_gain", 0.0)),
 drive_yaw_correction_limit_(get_parameter_or("drive_yaw_correction_limit", 0.54)),
 odom_frame_id_(get_parameter("odom_frame_id").as_string()),
-base_frame_id_(get_parameter("base_frame_id").as_string())
+base_frame_id_(get_parameter("base_frame_id").as_string()),
+slip_min_wheel_speed_(get_parameter_or("slip.min_wheel_speed", 0.1)),
+slip_window_(get_parameter_or("slip.window", 2.0)),
+slip_min_path_(get_parameter_or("slip.min_path", 0.3)),
+slip_motion_ratio_(get_parameter_or("slip.motion_ratio", 0.25)),
+slip_hold_(get_parameter_or("slip.hold", 1.0)),
+slip_half_tread_(get_parameter_or("slip.half_tread", 0.26))
 {
     odom_pub_ = this->create_publisher<nav_msgs::msg::Odometry>("/icart/odom", 10);
 
@@ -31,6 +37,11 @@ base_frame_id_(get_parameter("base_frame_id").as_string())
 
     emergency_sub_ = this->create_subscription<std_msgs::msg::Empty>(
         "emergency", 10, std::bind(&IcartDriver::emergency_callback, this, std::placeholders::_1));
+
+    pose_sub_ = this->create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
+        get_parameter_or<std::string>("slip.pose_topic", "/rsf_3d_localization/pose_with_covariance"), 10,
+        std::bind(&IcartDriver::pose_callback, this, std::placeholders::_1));
+    slip_pub_ = this->create_publisher<std_msgs::msg::Bool>("icart/drive_slip", 10);
 
     wheel_status_pub_ = this->create_publisher<sensor_msgs::msg::JointState>("icart/wheel_status", 10);
     twist_pub_ = this->create_publisher<geometry_msgs::msg::TwistStamped>("icart/wheel_twist", 10);
@@ -135,6 +146,75 @@ void IcartDriver::emergency_callback(const std_msgs::msg::Empty::SharedPtr msg)
     RCLCPP_INFO(this->get_logger(), "Emergency stop ypspur");
 }
 
+void IcartDriver::pose_callback(const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr msg)
+{
+    pose_x_ = msg->pose.pose.position.x;
+    pose_y_ = msg->pose.pose.position.y;
+    pose_valid_ = true;
+    last_pose_ = std::chrono::steady_clock::now();
+}
+
+void IcartDriver::update_slip()
+{
+    const auto now_tp = std::chrono::steady_clock::now();
+    const double now = std::chrono::duration<double>(now_tp.time_since_epoch()).count();
+    double v, w;
+    Spur_get_vel(&v, &w);
+    const double right = v + w * slip_half_tread_;
+    const double left = v - w * slip_half_tread_;
+    const bool imu_alive = now_tp - last_imu_ < std::chrono::milliseconds(cmd_vel_timeout_ms);
+    const bool pose_alive = pose_valid_ && now_tp - last_pose_ < std::chrono::seconds(1);
+    const double dt = slip_last_t_ < 0.0 ? 0.0 : std::min(now - slip_last_t_, 0.3);
+    slip_last_t_ = now;
+    slip_path_ += (std::abs(right) + std::abs(left)) / 2.0 * dt;
+    slip_yaw_ += yaw_rate_ * dt;
+
+    bool candidate = false;
+    if(!imu_alive || !pose_alive){
+        slip_samples_.clear();
+        slip_moving_since_ = -1.0;
+    }else{
+        slip_samples_.push_back({now, slip_path_, slip_yaw_, pose_x_, pose_y_});
+        while(!slip_samples_.empty() && now - slip_samples_.front().t > slip_window_ + 0.5){
+            slip_samples_.pop_front();
+        }
+        if(std::max(std::abs(right), std::abs(left)) >= slip_min_wheel_speed_){
+            if(slip_moving_since_ < 0.0) slip_moving_since_ = now;
+        }else{
+            slip_moving_since_ = -1.0;
+        }
+        if(slip_moving_since_ >= 0.0 && now - slip_moving_since_ >= slip_window_){
+            const auto it = std::find_if(slip_samples_.begin(), slip_samples_.end(),
+                [&](const SlipSample & s){ return s.t >= now - slip_window_; });
+            if(it != slip_samples_.end()){
+                const auto & last = slip_samples_.back();
+                const double path = last.path - it->path;
+                const double motion = std::hypot(last.x - it->x, last.y - it->y)
+                    + std::abs(last.yaw - it->yaw) * slip_half_tread_;
+                candidate = path >= slip_min_path_ && motion < slip_motion_ratio_ * path;
+            }
+        }
+    }
+
+    if(candidate){
+        if(slip_candidate_since_ < 0.0) slip_candidate_since_ = now;
+    }else{
+        slip_candidate_since_ = -1.0;
+    }
+    const bool slip = slip_candidate_since_ >= 0.0 && now - slip_candidate_since_ >= slip_hold_;
+    if(slip != slip_){
+        if(slip){
+            RCLCPP_WARN(this->get_logger(), "drive slip: wheels turning but body not moving (v %.2f, w %.2f)", v, w);
+        }else{
+            RCLCPP_INFO(this->get_logger(), "drive slip cleared");
+        }
+        slip_ = slip;
+    }
+    std_msgs::msg::Bool msg;
+    msg.data = slip_;
+    slip_pub_->publish(msg);
+}
+
 void IcartDriver::publish_status()
 {
     double ang_r, ang_l, vel_r, vel_l, torque_r, torque_l, v, w, v_ref, w_ref;
@@ -179,6 +259,7 @@ void IcartDriver::loop()
     }
 
     publish_odom();
+    update_slip();
 
     loop_count_++;
     if(loop_count_ * interval_ms >= 1000){

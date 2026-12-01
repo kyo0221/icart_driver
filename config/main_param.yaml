@@ -17,3 +17,11 @@ icart_driver:
     drive_yaw_correction_limit: 0.54
     odom_frame_id: icart_odom
     base_frame_id: base_footprint
+    slip:
+      pose_topic: /rsf_3d_localization/pose_with_covariance
+      min_wheel_speed: 0.1
+      window: 2.0
+      min_path: 0.3
+      motion_ratio: 0.25
+      hold: 1.0
+      half_tread: 0.26
